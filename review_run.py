@@ -5,7 +5,7 @@ start -> fetch-command / native dws -> next/ack -> stage decisions.json -> finis
 The fixed stage command preserves existing fields/sources and maps messageIndexes
 to source IDs and direction. Decisions: summary, tasks [{id, fields?, appendDetail?,
 messageIndexes?, sources?}], checks {requiredKey: note or {note, skipped}}, sync?.
-Only finish may publish successful coverage. A partial run keeps its data and cursor.
+Only finish may publish successful coverage. A partial run keeps its data and fixed window.
 """
 import argparse
 import copy
@@ -77,14 +77,14 @@ def load_run(runs, key):
 
 def progress(state):
     return {'run': state['id'], 'phase': state['phase'], 'start': state['start'], 'end': state['end'],
-            'mode': state['mode'], 'cursor': state['cursor'], 'pages': len(state['pages']),
+            'mode': state['mode'], 'pages': len(state['pages']),
             'messages': state.get('messageCount', 0), 'conversations': state.get('conversationCount', 0),
             'reviewed': len(state['reviewed']), 'chunks': len(state['chunks']),
             'skippedGroups': len(state.get('skippedConversations', [])),
             'remainingChecks': [k for k in state['requiredChecks'] if k not in state['checks']],
             'lastProgressAt': state['lastProgressAt'], 'attempts': state['attempts'],
             'lastError': state.get('lastError'),
-            'pageVerification': {k: state.get('pendingPage', {}).get(k) for k in ['attempts', 'confirmations']}}
+            'captureVerification': {k: state.get('capture', {}).get(k) for k in ['attempts']}}
 
 
 def completion_path(runs, session_id):
@@ -107,7 +107,7 @@ def bind_completion(runs, state, config, now, session_id=None):
     save(target, binding)
 
 
-def start(runs, config, root, end=None, full=False, session_id=None, expected_complete_run=None):
+def start(runs, config, root, end=None, session_id=None, expected_complete_run=None):
     from update_inbox import open_view, parse_aware
     need(not config.get('requireAutoCompletion') or session_id or os.environ.get('CODEX_THREAD_ID'),
          '自动结束检查需要当前Codex会话身份CODEX_THREAD_ID；未绑定，不创建或接管整理')
@@ -129,6 +129,15 @@ def start(runs, config, root, end=None, full=False, session_id=None, expected_co
                 if 'report' in state['requiredChecks']:
                     state['requiredChecks'] = [k for k in state['requiredChecks'] if k != 'report']
                     state['checks'].pop('report', None)
+                # Every run scans the recent window; re-anchor a zero-progress fetch run to it.
+                if state['phase'] == 'fetch' and not state['pages']:
+                    days = int(config.get('scanWindowDays', 1))
+                    e = dt.datetime.fromisoformat(state['end'])
+                    earliest = dt.datetime.fromisoformat(config['earliestDate']).replace(tzinfo=e.tzinfo)
+                    state['start'] = max(earliest, e - dt.timedelta(days=days)).isoformat()
+                # Capture is idempotent: a resumed fetch re-reads the fixed window from scratch.
+                if state['phase'] == 'fetch' and state.pop('capture', None) is not None:
+                    (path / 'capture-pending.json').unlink(missing_ok=True)
                 # Redaction rules may have improved since this run cached its messages.
                 if remask(path, state, group_filter(config, read(path / 'open-at-start.json'))):
                     state['remaskedAt'] = stamp()
@@ -140,15 +149,11 @@ def start(runs, config, root, end=None, full=False, session_id=None, expected_co
         view = open_view(root)
         sync = view.get('sync') or {}
         earliest = dt.datetime.fromisoformat(config['earliestDate']).replace(tzinfo=end.tzinfo)
-        last = parse_aware(sync['scannedThrough'], 'scannedThrough') if sync.get('scannedThrough') else None
-        last_full = parse_aware(sync['lastFullScan'], 'lastFullScan') if sync.get('lastFullScan') else None
-        monday = end - dt.timedelta(days=end.weekday())
-        monday = monday.replace(hour=0, minute=0, second=0)
-        full = full or last is None or last_full is None or end - last_full > dt.timedelta(days=7) or (end.weekday() == 0 and end.hour >= 9 and last_full < monday)
-        # The weekly full scan only re-checks the past week: daily runs already read everything once, and pages
-        # are verified by re-reading, so going further back mostly re-reads the same messages.
-        days = int(config.get('fullScanDays', 7))
-        begin = max(earliest, end - dt.timedelta(days=days)) if full else max(earliest, last - dt.timedelta(minutes=15))
+        # Every run scans only the recent window (default 1 day). Small windows converge reliably under
+        # the server's unstable pagination, and the twice-daily schedule overlaps so nothing is missed
+        # in normal operation. A gap longer than the window is intentionally not back-filled.
+        days = int(config.get('scanWindowDays', 1))
+        begin = max(earliest, end - dt.timedelta(days=days))
         need(begin <= end, '扫描起止时间倒置')
         key_time = now
         key = key_time.strftime('%Y%m%d-%H%M%S')
@@ -160,12 +165,11 @@ def start(runs, config, root, end=None, full=False, session_id=None, expected_co
         path.mkdir(mode=0o700)
         (path / 'pages').mkdir(mode=0o700)
         state = {'version': 1, 'id': key, 'identity': identity, 'root': str(root.resolve()),
-                 'start': begin.isoformat(), 'end': end.isoformat(), 'mode': 'full' if full else 'incremental',
-                 'baseline': sync.get('scannedThrough'), 'phase': 'fetch', 'cursor': '0', 'pages': [],
+                 'start': begin.isoformat(), 'end': end.isoformat(), 'mode': 'incremental',
+                 'baseline': sync.get('scannedThrough'), 'phase': 'fetch', 'pages': [],
                  'chunks': [], 'reviewed': {}, 'presented': {}, 'checks': {},
                  'requiredChecks': STAGES + ['task:' + t['id'] for t in view['open']],
                  'attempts': 1, 'lastProgressAt': stamp(), 'createdAt': stamp(),
-                 'verifyMessagePages': config.get('verifyMessagePages', False),
                  'groupFilter': group_filter(config, view)}
         save(path / 'open-at-start.json', view)
         bind_completion(runs, state, config, now, session_id)
@@ -364,13 +368,6 @@ def remask(path, state, conversation_filter=None):
             page['sha'] = digest(cleaned)
             changed = True
     changed = scrub_pages(path, state) or changed
-    pending = state.get('pendingPage')
-    if pending and pending.get('union'):
-        union = [clean_cached(m) for m in pending['union']]
-        mask_sequence(union)
-        if union != pending['union']:
-            pending['union'] = union
-            changed = True
     if conversation_filter is not None and conversation_filter != state.get('groupFilter'):
         state['groupFilter'] = conversation_filter
         changed = True
@@ -522,60 +519,57 @@ def prepare(path, state):
                  messageCount=len(messages), conversationCount=len(groups), skippedConversations=skipped)
 
 
-def ingest(runs, key, cursor, response):
+def capture(runs, key, response):
+    """Accumulate whole-window `dws --page-all` reads until one adds no new message; commit the union.
+
+    The dws search pagination returns a varying subset on each call, so requiring two identical reads
+    never settles on a busy window. We union the in-range messages and stop when a read contributes
+    nothing new. Out-of-range edge extras are dropped, never fatal. The paging receipt guards truncation.
+    """
     with locked(runs):
         path, state = load_run(runs, key)
-        need(state['phase'] == 'fetch', '分页已完成，不能追加另一批边界的数据')
-        need(response.get('success') is True, 'dws 未返回成功；保留原游标，不把失败当空页')
+        need(state['phase'] == 'fetch', '捕获已完成，按当前阶段继续审阅')
+        need(response.get('success') is True, 'dws 未返回成功；保留水位，不把失败当空窗')
         data = response.get('result')
-        need(isinstance(data, dict) and type(data.get('hasMore')) is bool, '分页响应缺少 hasMore')
-        groups = data.get('conversationMessagesList')
-        need(isinstance(groups, list), '分页响应缺少会话列表')
+        paging = response.get('paging')
+        need(isinstance(data, dict) and isinstance(data.get('conversationMessagesList'), list), '捕获响应缺少会话列表')
+        need(isinstance(paging, dict) and paging.get('truncated') is False and paging.get('sourceExhausted') is True
+             and data.get('hasMore') is False, '来源未抓全（截断或仍有续页）；保留水位，需核对来源')
+        groups = data['conversationMessagesList']
         need(all(isinstance(g, dict) and isinstance(g.get('messages'), list) for g in groups), '会话消息列表格式错误')
-        messages = [normalize_message(m, g) for g in groups for m in g.get('messages', [])]
-        mask_sequence(messages)
         begin = dt.datetime.fromisoformat(state['start']).replace(tzinfo=None)
         end = dt.datetime.fromisoformat(state['end']).replace(tzinfo=None)
-        need(all(begin <= dt.datetime.fromisoformat(m['createTime']).replace(tzinfo=None) <= end for m in messages), '消息超出固定扫描边界')
-        normalized = {'messages': messages, 'hasMore': data['hasMore'], 'nextCursor': str(data.get('nextCursor', ''))}
-        hashed = digest(normalized)
-        prior = next((p for p in state['pages'] if p['cursor'] == cursor), None)
-        if prior:
-            need(prior.get('fetchedSha', prior['sha']) == hashed, '重试同一页返回不同内容；保留已有记录并报告')
-            return progress(state)
-        need(cursor == state['cursor'], '游标与已保存进度不同，不能跳页')
-        if data['hasMore']:
-            nxt = normalized['nextCursor']
-            need(nxt and nxt != cursor and all(p['cursor'] != nxt for p in state['pages']), '分页游标没有前进')
-        if state.get('verifyMessagePages'):
-            pending = state.get('pendingPage', {'cursor': cursor, 'attempts': 0, 'union': [], 'confirmations': 0})
-            need(pending['cursor'] == cursor, '分页复核游标不同')
-            merged = {(m['openConversationId'], m['openMessageId']): m for m in pending['union']}
-            merged.update({(m['openConversationId'], m['openMessageId']): m for m in messages})
-            complete_set = {(m['openConversationId'], m['openMessageId']) for m in messages} == set(merged)
-            fingerprint = digest({'messages': sorted(messages, key=lambda m: (m['openConversationId'], m['openMessageId'])), 'hasMore': data['hasMore']})
-            confirmations = (pending['confirmations'] + 1 if pending.get('fingerprint') == fingerprint else 1) if complete_set else 0
-            pending.update(attempts=pending['attempts'] + 1, union=list(merged.values()),
-                           fingerprint=fingerprint, confirmations=confirmations)
-            # Same-cursor reads can silently omit a group half or even the final page.
-            # Do not advance until two full observations agree; an empty continuation is never proof.
-            if confirmations < 2 or (not messages and data['hasMore']):
-                state['pendingPage'] = pending
-                state['lastProgressAt'] = stamp()
-                save(path / 'review.json', state)
-                need(pending['attempts'] < 3, '同一游标3次仍未取得一致完整分页；保留已见消息和原游标，需核对来源，不得跳页')
-                return progress(state)
-            state.pop('pendingPage', None)
-        name = f'pages/{len(state["pages"]):04}.json'
-        save(path / name, normalized)
-        receipt = {'file': name, 'sha': hashed, 'cursor': cursor}
-        if state.get('verifyMessagePages'):
-            receipt['verification'] = {'attempts': pending['attempts'], 'confirmations': pending['confirmations']}
-        state['pages'].append(receipt)
-        scrub_pages(path, state)   # a pair can straddle this page and an earlier one
-        state['cursor'] = normalized['nextCursor'] if data['hasMore'] else None
-        if not data['hasMore']:
+        rows, dropped = {}, 0
+        for g in groups:
+            for m in g.get('messages', []):
+                norm = normalize_message(m, g)
+                t = dt.datetime.fromisoformat(norm['createTime']).replace(tzinfo=None)
+                if begin <= t <= end:
+                    rows[(norm['openConversationId'], norm['openMessageId'])] = norm
+                else:
+                    dropped += 1
+        pending_file = path / 'capture-pending.json'
+        union = {(m['openConversationId'], m['openMessageId']): m
+                 for m in (read(pending_file)['messages'] if pending_file.exists() else [])}
+        fresh_ids = set(rows) - set(union)
+        union.update(rows)
+        messages = sorted(union.values(), key=lambda m: (m['openConversationId'], m['openMessageId']))
+        mask_sequence(messages)
+        normalized = {'messages': messages, 'hasMore': False, 'nextCursor': ''}
+        pending = state.get('capture')
+        attempts = pending['attempts'] + 1 if pending else 1
+        if pending and not fresh_ids:
+            name = 'pages/0000.json'
+            save(path / name, normalized)
+            state['pages'] = [{'file': name, 'sha': digest(normalized), 'verification': {'reads': attempts}}]
+            state['outOfRangeDropped'] = dropped
+            state.pop('capture', None)
+            pending_file.unlink(missing_ok=True)
             prepare(path, state)
+        else:
+            need(attempts < 5, '整窗5次读取仍在新增消息，来源未收敛；保留水位，需核对来源')
+            save(pending_file, normalized)
+            state['capture'] = {'attempts': attempts}
         state['lastProgressAt'] = stamp()
         state.pop('lastError', None)
         save(path / 'review.json', state)
@@ -642,17 +636,17 @@ def verify_identity(state, config):
 
 
 def fetch_command(runs, key, config, project):
-    """Print one native dws invocation. Never runs an API or a background loop."""
+    """Print one native whole-window dws invocation. Never runs an API or a background loop."""
     _, state = load_run(runs, key)
     verify_identity(state, config)
-    need(state['phase'] == 'fetch' and state['cursor'] is not None, '本轮分页已结束，按当前阶段继续审阅')
+    need(state['phase'] == 'fetch', '本轮捕获已结束，按当前阶段继续审阅')
     zone = ZoneInfo(config['timeZone'])
     local = lambda value: dt.datetime.fromisoformat(value).astimezone(zone).strftime('%Y-%m-%d %H:%M:%S')
     native = ['dws', 'chat', 'message', 'list-all', '--start', local(state['start']), '--end', local(state['end']),
-              '--limit', '100', '--cursor', state['cursor'], '--profile', config['profile'], '--format', 'json']
+              '--page-all', '--page-limit', '500', '--limit', '100', '--profile', config['profile'], '--format', 'json']
     receiver = [sys.executable, str(project.resolve() / 'review_run.py'), '--project', str(project.resolve()),
-                'ingest', '--run', key, '--cursor', state['cursor']]
-    return {'run': key, 'cursor': state['cursor'], 'command': 'set -o pipefail\n' + shlex.join(native) + ' | ' + shlex.join(receiver)}
+                'capture', '--run', key]
+    return {'run': key, 'command': 'set -o pipefail\n' + shlex.join(native) + ' | ' + shlex.join(receiver)}
 
 
 def stage_candidate(runs, key, document, config):
@@ -661,7 +655,7 @@ def stage_candidate(runs, key, document, config):
     with locked(runs):
         path, state = load_run(runs, key)
         verify_identity(state, config)
-        need(state['phase'] == 'review' and state['cursor'] is None, '先完成分页与全文阅读')
+        need(state['phase'] == 'review', '先完成捕获与全文阅读')
         need(set(state['reviewed']) == {c['id'] for c in state['chunks']}, '先完整阅读本轮所有段落')
         need(isinstance(document, dict) and not (set(document) - {'tasks', 'checks', 'summary', 'sync'}), '判断JSON包含无效字段')
         summary = document.get('summary')
@@ -744,9 +738,8 @@ def stage_candidate(runs, key, document, config):
 
 def validate_ready(runs, key, sync, old_sync):
     path, state = load_run(runs, key)
-    need(state['phase'] == 'review' and state['cursor'] is None, '尚未完成分页')
-    if state.get('verifyMessagePages'):
-        need(all(p.get('verification', {}).get('confirmations', 0) >= 2 for p in state['pages']), '尚有未经两次一致复核的分页')
+    need(state['phase'] == 'review', '尚未完成捕获')
+    need(all(p.get('verification', {}).get('reads', 0) >= 2 for p in state['pages']), '尚有未经收敛复核的捕获')
     need(set(state['reviewed']) == {c['id'] for c in state['chunks']}, '尚有未审阅的聊天段落')
     need(all(state['reviewed'][c['id']]['sha'] == c['sha'] for c in state['chunks']), '审阅内容身份不一致')
     need(all(k in state['checks'] for k in state['requiredChecks']), '尚有未完成的待办或跨系统核对')
@@ -756,7 +749,7 @@ def validate_ready(runs, key, sync, old_sync):
 
 
 def work_fingerprint(state):
-    return digest({k: state.get(k) for k in ['phase', 'cursor', 'pages', 'chunks', 'candidateHash']} | {
+    return digest({k: state.get(k) for k in ['phase', 'capture', 'pages', 'chunks', 'candidateHash']} | {
         'reviewed': sorted(state['reviewed']), 'checks': sorted(state['checks'])})
 
 
@@ -873,10 +866,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=pathlib.Path, default=HERE)
     sub = parser.add_subparsers(dest='cmd', required=True)
-    p = sub.add_parser('start'); p.add_argument('--end'); p.add_argument('--full', action='store_true')
-    for cmd in ['status', 'fetch-command', 'ingest', 'next', 'ack', 'check', 'stage', 'finish', 'fail', 'redact']:
+    p = sub.add_parser('start'); p.add_argument('--end')
+    for cmd in ['status', 'fetch-command', 'capture', 'next', 'ack', 'check', 'stage', 'finish', 'fail', 'redact']:
         p = sub.add_parser(cmd); p.add_argument('--run', required=True)
-        if cmd == 'ingest': p.add_argument('--cursor', required=True)
         if cmd == 'next': p.add_argument('--count', type=int, default=1)
         if cmd in ['ack', 'stage', 'finish']: p.add_argument('--input', type=pathlib.Path, required=cmd != 'finish')
         if cmd == 'check':
@@ -890,10 +882,10 @@ def main():
     try:
         if args.cmd == 'start':
             config = read(args.project / 'config.json')
-            value = start(runs, config, pathlib.Path(config['dataDirectory']).expanduser(), args.end, args.full)
+            value = start(runs, config, pathlib.Path(config['dataDirectory']).expanduser(), args.end)
         elif args.cmd == 'status': value = progress(load_run(runs, args.run)[1])
         elif args.cmd == 'fetch-command': value = fetch_command(runs, args.run, read(args.project / 'config.json'), args.project)
-        elif args.cmd == 'ingest': value = ingest(runs, args.run, args.cursor, json.load(sys.stdin))
+        elif args.cmd == 'capture': value = capture(runs, args.run, json.load(sys.stdin))
         elif args.cmd == 'next': value = next_chunks(runs, args.run, args.count)
         elif args.cmd == 'ack': value = acknowledge(runs, args.run, read(args.input))
         elif args.cmd == 'check': value = check_stage(runs, args.run, args.key, args.note, args.skipped)

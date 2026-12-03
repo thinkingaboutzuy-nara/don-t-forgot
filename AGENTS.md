@@ -17,7 +17,7 @@ Mac 原生悬浮窗，显示从钉钉聊天整理出的个人待办；Codex 每�
 | `使用说明.md` | 给用户看的操作说明 |
 | `更新日志.md` | 用户看得到的改动，按日期倒序；构建时打包为 `changelog.md`，在 ⓘ 里显示，最新标题的日期就是版本号 |
 | `开发计划.md` | 已确认、尚未开始的功能，含做法与验收；做完移到 `更新日志.md` |
-| `tests/` | `verify_store.py`（窗口状态逻辑）、`verify_merge.py`（合并器）、`verify_review.py`（整理中断恢复与完成检查），都只用临时合成数据；`ui_snapshot.py` 在数据副本上驱动真实窗口截图（含 ⓘ 弹层、模拟点通知、右键与“…”菜单），不需要录屏权限；`ui_fixture.py` 生成截图用的合成数据 |
+| `tests/` | `verify_store.py`（窗口状态逻辑）、`verify_capture.py`（整窗捕获收敛与边界过滤）、`verify_merge.py`（合并器）、`verify_review.py`（整理中断恢复与完成检查）、`verify_stop_guard.py`（结束检查），都只用临时合成数据；`ui_snapshot.py` 在数据副本上驱动真实窗口截图（含 ⓘ 弹层、模拟点通知、右键与“…”菜单），不需要录屏权限；`ui_fixture.py` 生成截图用的合成数据 |
 | `.github/workflows/macos-check.yml` | GitHub 上的 PR 检查：在 macOS 上跑三份测试、构建并截图（只用合成数据） |
 | `package_skill.sh` | 重新生成 `技能分享/钉钉待办悬浮窗-skill.zip` |
 | `README.md`、`config.example.json`、`.gitignore` | 仓库首页、配置模板、不进仓库的本机内容清单 |
@@ -47,14 +47,14 @@ Mac 原生悬浮窗，显示从钉钉聊天整理出的个人待办；Codex 每�
 ## 修改流程
 
 1. **改界面或状态逻辑**：编辑 `TodoWindow.swift`。状态优先级在 Swift 的 `TodoStore.status` 和 Python 的 `effective_status` 各有一份，两边要一起改。期限一律经 `TodoStore.due`（自己改的优先），不要直接读 `todo.due`。通知只在 `TodoStore.scheduledNotices` / `takeImmediateNotices` 里规划，`Notifier` 只负责投递。用户看得到的改动同时写进 `更新日志.md`。
-2. **验证**：运行 `python3 tests/verify_store.py && python3 tests/verify_merge.py && python3 tests/verify_review.py && python3 tests/verify_stop_guard.py`。界面改动用 `python3 tests/ui_snapshot.py --data <数据副本或 ui_fixture.py 生成的目录> --out <目录> --steps "..."` 截图，只检查受影响的操作；不要指向正式数据目录。
+2. **验证**：运行 `python3 tests/verify_store.py && python3 tests/verify_capture.py && python3 tests/verify_merge.py && python3 tests/verify_review.py && python3 tests/verify_stop_guard.py`。界面改动用 `python3 tests/ui_snapshot.py --data <数据副本或 ui_fixture.py 生成的目录> --out <目录> --steps "..."` 截图，只检查受影响的操作；不要指向正式数据目录。
 3. **构建并重启**：运行 `python3 build_app.py`；如有旧的 `别忘了.app.previous`，确认无用后先删除。它会同时装到“应用程序”，若提示登录启动项仍指向别处，按提示改。然后运行 `launchctl kickstart -k gui/$(id -u)/local.vn.dingtalk-todo`。
    - 窗口尺寸只由面板自己决定（`NSHostingView.sizingOptions = []`），内容在列表里滚动；不要改回默认，否则内容会把窗口撑得比屏幕还高。
 4. **改整理规则**：直接改写 `整理规则.md` 的对应条目，不追加补丁段落；定时任务的 prompt 不需要动。
-   - 读取范围：每周一的完整回扫只往回 `fullScanDays` 天（默认 7）；`groupScope: "participated"` 时群聊只读我发过言、被 @（`selfNames`）或 @所有人、关联未完成事项、或列在 `keepConversations` 的群，`skipConversations` 永远跳过；跳过的群及条数记在本轮 `skippedConversations` 和整理摘要里。续接旧轮次时按最新遮蔽规则与群设置重整缓存（`remask`），未变的段落保留阅读记录。
+   - 读取范围：每轮只抓最近 `scanWindowDays` 天（默认 1）；窗口小、服务端整窗分页稳定收敛，每天 09:00/14:00 两轮相邻重叠，正常运行不漏消息，超过窗口的停机缺口不自动补扫；零进度 fetch 轮续接时重锚到最近窗口；`groupScope: "participated"` 时群聊只读我发过言、被 @（`selfNames`）或 @所有人、关联未完成事项、或列在 `keepConversations` 的群，`skipConversations` 永远跳过；跳过的群及条数记在本轮 `skippedConversations` 和整理摘要里。续接旧轮次时按最新遮蔽规则与群设置重整缓存（`remask`），未变的段落保留阅读记录。
    - 阅读时发现规则漏遮的敏感内容，用 `redact --run <run> --index N` 整条隐藏并继续，不要停下整轮；只记录消息 ID。整理失败时 `inbox.sync` 写 `failedRunId`/`failedRunThreadId`，浮窗“打开整理对话”在失败时指向出错的那一轮，成功后清空。浮窗读清单时某一件格式有误只跳过那一件并提示，其他照常显示。
    - 遮蔽分两层：`safe_text` 按单条消息处理已知格式；`mask_sequence`/`mask_message` 按上下文处理没有标签的登录材料（同一发送人 10 分钟内相邻的账号+短密码、同条消息、引用/转发、登录提示后的短串），读入、跨页、续接重整都会执行。`next` 输出前与来源引用生成前再用 `leaked_login` 检查，仍有疑似登录材料就报错停止，不带出原值。单独的邮箱或短串不遮。
-   - 分页用 `fetch-command --run <run>` 生成的原生DWS命令，不手抄游标。判断写UTF-8 decisions.json，经 `stage --run <run> --input <文件>` 自动保留原字段/来源、按messageIndexes生成消息依据及方向、登记实际核对；`finish --run <run>` 从固定候选完成合并与同ID读回。不再写临时候选拼接脚本。事项现状用 `fields.detail` 整段改写（两句以内），不用 `appendDetail` 追加经过。JSON及CLI明确UTF-8，回归覆盖C/ASCII语系完整流程。
+   - 捕获用 `fetch-command --run <run>` 生成的原生DWS `--page-all` 整窗命令，不手抄游标；`capture` 按消息ID累积并集直到某次读取不再新增才提交，范围外边界消息丢弃并记数，paging 截断/未抓全不当空窗，5 次读取仍持续新增则报来源未收敛。续接即重抓同一固定窗口，无游标可丢。判断写UTF-8 decisions.json，经 `stage --run <run> --input <文件>` 自动保留原字段/来源、按messageIndexes生成消息依据及方向、登记实际核对；`finish --run <run>` 从固定候选完成合并与同ID读回。不再写临时候选拼接脚本。事项现状用 `fields.detail` 整段改写（两句以内），不用 `appendDetail` 追加经过。JSON及CLI明确UTF-8，回归覆盖C/ASCII语系完整流程。
 5. **同步到两个远端**（用户要求每次修复都同步）：`git add -A && git commit`，再 `git push origin main && git push github main`。
    - `origin` 是内部 Gitea，`github` 是公开仓库 https://github.com/thinkingaboutzuy-nara/don-t-forgot ，地址见 `git remote -v`。
    - 提交身份已在本仓库设为 GitHub 账号的 noreply 信箱，不要改回公司信箱。

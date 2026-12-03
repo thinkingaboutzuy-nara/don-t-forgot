@@ -34,7 +34,7 @@ def verify_fixed_candidate():
         msg['result']['conversationMessagesList'][0]['messages'].append(outgoing)
         msg['result']['conversationMessagesList'].append({'openConversationId': 'group-chat', 'title': '演示群', 'singleChat': False,
             'messages': [{**outgoing, 'openConversationId': 'group-chat', 'openMessageId': 'fixture-msg3'}]})
-        review.ingest(runs, run, '0', msg); review.ingest(runs, run, '0', msg)
+        review.capture(runs, run, window(msg)); review.capture(runs, run, window(msg))
         doc = {'summary': '合成候选已核对', 'tasks': [{'id': 'fixture-old', 'appendDetail': '补充新进度', 'messageIndexes': [1, 1]},
                     {'id': 'fixture-new', 'fields': {'title': '核对群内新要求', 'detail': '已阅读新的独立要求', 'category': 'action', 'priority': 1}, 'messageIndexes': [2, 3]}],
                'checks': {k: '合成核对已完成，无外部系统操作。' for k in review.load_run(runs, run)[1]['requiredChecks']}}
@@ -99,8 +99,8 @@ def verify_utf8_cli():
             return json.loads(p.stdout.decode('utf-8')) if ok else p.stderr.decode('utf-8')
         run = cli('start', '--end', '2026-10-20T09:00:00+08:00')['run']
         msg = page('', False, '核对中文候选：引号“测试”、换行\n及表情🙂。')
-        cli('ingest', '--run', run, '--cursor', '0', payload=msg)
-        assert cli('ingest', '--run', run, '--cursor', '0', payload=msg)['phase'] == 'review'
+        cli('capture', '--run', run, payload=window(msg))
+        assert cli('capture', '--run', run, payload=window(msg))['phase'] == 'review'
         for chunk in cli('next', '--run', run)['chunks']:
             path = project / 'ack.json'
             path.write_text(json.dumps([{'id': chunk['id'], 'sha': chunk['sha'], 'note': '已阅读中文消息，保留引号、换行及表情。'}], ensure_ascii=False), encoding='utf-8')
@@ -148,37 +148,54 @@ def page(cursor='next', more=True, content='请核对演示事项。'):
                               'senderOpenDingTalkId': 'fixture-person', 'content': content}]}]}}
 
 
+def window(resp):
+    """Wrap a synthetic result as a complete whole-window capture response."""
+    result = resp.get('result', {})
+    groups = result.get('conversationMessagesList', [])
+    return {'success': resp.get('success', True),
+            'paging': {'truncated': False, 'sourceExhausted': True, 'hasMore': False,
+                       'pages': 1, 'total': sum(len(g.get('messages', [])) for g in groups)},
+            'result': {'hasMore': False, 'nextCursor': '', 'conversationMessagesList': groups}}
+
+
+def feed(runs, run, resp):
+    """Two identical whole-window reads commit the capture."""
+    resp = window(resp)
+    review.capture(runs, run, resp)
+    return review.capture(runs, run, resp)
+
+
 def verify_page_consistency():
     with tempfile.TemporaryDirectory(prefix='todo-page-proof-') as tmp:
         tmp = pathlib.Path(tmp); root = tmp / 'data'; runs = tmp / 'runs'
-        config = {'timeZone': 'Asia/Taipei', 'profile': 'fixture:person', 'earliestDate': '2026-10-01', 'verifyMessagePages': True}
+        config = {'timeZone': 'Asia/Taipei', 'profile': 'fixture:person', 'earliestDate': '2026-10-01'}
         run = review.start(runs, config, root, '2026-10-20T09:00:00+08:00')['run']
-        partial = page(); full = copy.deepcopy(partial)
-        extra = copy.deepcopy(full['result']['conversationMessagesList'][0]['messages'][0]); extra['openMessageId'] = 'fixture-second'; extra['content'] = '需要跟进的第二件演示事项'
-        full['result']['conversationMessagesList'][0]['messages'].append(extra)
-        assert review.ingest(runs, run, '0', partial)['pages'] == 0
-        assert review.ingest(runs, run, '0', full)['pages'] == 0
-        assert review.ingest(runs, run, '0', full)['pages'] == 1
-        empty_final = {'success': True, 'result': {'hasMore': False, 'conversationMessagesList': []}}
-        assert review.ingest(runs, run, 'next', empty_final)['phase'] == 'fetch'
-        assert review.ingest(runs, run, 'next', empty_final)['phase'] == 'review'
+        one = window(page('', False))
+        two = copy.deepcopy(one)
+        extra = copy.deepcopy(two['result']['conversationMessagesList'][0]['messages'][0])
+        extra['openMessageId'] = 'fixture-second'; extra['content'] = '需要跟进的第二件演示事项'
+        two['result']['conversationMessagesList'][0]['messages'].append(extra); two['paging']['total'] = 2
+        # A read that omits a message never commits; two agreeing full reads do.
+        assert review.capture(runs, run, one)['phase'] == 'fetch'
+        assert review.capture(runs, run, two)['phase'] == 'fetch'
+        assert review.capture(runs, run, two)['phase'] == 'review'
         assert review.load_run(runs, run)[1]['messageCount'] == 2
         while True:
             batch = review.next_chunks(runs, run, 3)['chunks']
             if not batch: break
             review.acknowledge(runs, run, [{'id': c['id'], 'sha': c['sha'], 'note': '两条合成业务消息均已完整核对。'} for c in batch])
         for k in review.load_run(runs, run)[1]['requiredChecks']: review.check_stage(runs, run, k, '本项为合成数据核对，通过，不执行外部写入。')
-        review.finish(runs, run, {'tasks': []}, '合成分页复核通过')
+        review.finish(runs, run, {'tasks': []}, '合成整窗复核通过')
         witness = review.read(runs / run / 'message-ids.json')
         assert len(witness) == 2 and all('content' not in m for m in witness)
+        # An empty window is a legitimate complete capture, not a stalled continuation.
         run2 = review.start(runs, config, root, '2026-10-20T10:00:00+08:00')['run']
-        empty_more = {'success': True, 'result': {'hasMore': True, 'nextCursor': 'later', 'conversationMessagesList': []}}
-        review.ingest(runs, run2, '0', empty_more); review.ingest(runs, run2, '0', empty_more)
-        rejects(lambda: review.ingest(runs, run2, '0', empty_more), 'empty continuation must never be accepted')
-        state = review.load_run(runs, run2)[1]
-        assert state['cursor'] == '0' and not state['pages'] and state['pendingPage']['attempts'] == 3
+        empty = window({'result': {'conversationMessagesList': []}})
+        assert review.capture(runs, run2, empty)['phase'] == 'fetch'
+        assert review.capture(runs, run2, empty)['phase'] == 'review'
+        assert review.load_run(runs, run2)[1]['messageCount'] == 0
         assert review.read(root / 'inbox.json')['sync']['scannedThrough'] == '2026-10-20T09:00:00+08:00'
-    print('PASS: partial-page recovery, repeated empty continuation rejection, final-page verification, identity witness')
+    print('PASS: whole-window double-read agreement, identity witness, empty window completes')
 
 
 def verify():
@@ -193,32 +210,23 @@ def verify():
         (root / 'actions.json').write_text('{"fixture-task":{"status":"snoozed","until":9999999999,"updatedAt":"2026-10-20T00:00:00Z","reason":"稍后处理"}}')
         manual = (root / 'actions.json').read_bytes()
         config = {'timeZone': 'Asia/Taipei', 'profile': 'fixture:person', 'earliestDate': '2026-10-01'}
-        run = review.start(runs, config, root, '2026-10-20T09:00:00+08:00', True)['run']
+        run = review.start(runs, config, root, '2026-10-20T09:00:00+08:00')['run']
         path, state = review.load_run(runs, run)
         baseline = (root / 'inbox.json').read_bytes()
         rejects(lambda: inbox.merge(root, {'sync': {'state': 'ok', 'scope': '未读也声称成功',
                 'scannedThrough': '2026-10-20T09:00:00+08:00'}}, review_root=runs), 'missing receipt')
         rejects(lambda: review.finish(runs, run, {}, '还没抓取'), 'fetch incomplete')
-        rejects(lambda: review.ingest(runs, run, '0', {'success': False}), 'API failure is not empty')
-        rejects(lambda: review.ingest(runs, run, '0', page('0')), 'stalled cursor')
-        outside = page(); outside['result']['conversationMessagesList'][0]['messages'][0]['createTime'] = '2026-09-30 00:00:00'
-        rejects(lambda: review.ingest(runs, run, '0', outside), 'outside boundary')
+        rejects(lambda: review.capture(runs, run, {'success': False}), 'API failure is not empty')
+        truncated = window(page('', False)); truncated['paging']['truncated'] = True
+        rejects(lambda: review.capture(runs, run, truncated), 'truncated source')
         assert (root / 'inbox.json').read_bytes() == baseline
         text = '合成的完整文本。' * 2500
-        first = page(content=text)
-        review.ingest(runs, run, '0', first)
-        # Retry same page is idempotent; alternate payload or skipping a cursor is rejected.
-        review.ingest(runs, run, '0', first)
-        rejects(lambda: review.ingest(runs, run, '0', page(content='另一个内容')), 'same cursor changed')
-        rejects(lambda: review.ingest(runs, run, 'wrong', page()), 'skip page')
-        resumed = review.start(runs, config, root, '2026-10-21T10:00:00+08:00', True)
-        assert resumed['run'] == run and resumed['cursor'] == 'next' and resumed['pages'] == 1
+        first = window(page(content=text))
+        feed(runs, run, first)
+        resumed = review.start(runs, config, root, '2026-10-21T10:00:00+08:00')
+        assert resumed['run'] == run and resumed['pages'] == 1
         assert resumed['end'] == '2026-10-20T09:00:00+08:00', 'Resume must not move the end'
         rejects(lambda: review.start(runs, {**config, 'profile': 'other'}, root), 'identity drift')
-        # Empty page with hasMore=true still advances; only false finishes the fetch.
-        empty = {'success': True, 'result': {'hasMore': True, 'nextCursor': 'last', 'conversationMessagesList': []}}
-        review.ingest(runs, run, 'next', empty)
-        review.ingest(runs, run, 'last', {'success': True, 'result': {'hasMore': False, 'conversationMessagesList': []}})
         state = review.load_run(runs, run)[1]
         assert state['messageCount'] == 1 and len(state['chunks']) >= 3
         chunks = review.read(path / 'chunks.json')
@@ -267,7 +275,7 @@ def verify():
         rejects(lambda: review.finish(runs, run, {'tasks': []}, '另一份增量'), 'replay altered payload')
         followup = review.start(runs, config, root, '2026-10-20T10:00:00+08:00')
         assert followup['run'] != run and followup['mode'] == 'incremental'
-        assert followup['start'] == '2026-10-20T08:45:00+08:00'
+        assert followup['start'] == '2026-10-19T10:00:00+08:00'
         review.prune_completed(runs, keep=0)
         assert (runs / followup['run'] / 'review.json').exists(), 'Cleanup must preserve unfinished work'
         assert not path.exists()
@@ -277,7 +285,7 @@ def verify():
         assert review.safe_text('密码在后面 Example123!').startswith('[登录材料')
         assert review.safe_text('https://Example.test/a?x=123Ab!') == '[链接]'
         assert 'signature' not in review.safe_text('详情 https://example.test/a?signature=secret')
-    print('PASS: resumable pages/read progress, bounded lossless chunks, identity/cursor guards, completion gate, manual state, crash recovery, cleanup')
+    print('PASS: resumable capture/read progress, bounded lossless chunks, identity guards, completion gate, manual state, crash recovery, cleanup')
 
 
 def verify_api_redaction():
@@ -315,7 +323,7 @@ def verify_api_redaction():
         run = review.start(runs, config, root, '2026-11-02T09:00:00+08:00')['run']
         response = {'success': True, 'result': {'hasMore': False, 'conversationMessagesList': [
             {'openConversationId': 'fixture-chat', 'title': '演示', 'singleChat': True, 'messages': [msg]}]}}
-        review.ingest(runs, run, '0', response)
+        feed(runs, run, response)
         shown = review.next_chunks(runs, run)['chunks']
         for f in [*(runs / run / 'pages').glob('*.json'), runs / run / 'messages.json', runs / run / 'chunks.json']:
             cached = f.read_text(encoding='utf-8')
@@ -336,7 +344,7 @@ def verify_remask_on_resume():
         project = pathlib.Path(tmp); root = project / 'data'; runs = project / 'work/runs'
         config = {'timeZone': 'Asia/Taipei', 'profile': 'fixture:person', 'earliestDate': '2026-10-01',
                   'dataDirectory': str(root), 'selfOpenDingTalkId': 'fixture-self'}
-        run = review.start(runs, config, root, '2026-10-21T09:00:00+08:00')['run']
+        run = review.start(runs, config, root, '2026-10-20T09:00:00+08:00')['run']
         response = page('', False, '请核对演示事项。')
         response['result']['conversationMessagesList'].append({'openConversationId': 'key-chat', 'title': '配置群', 'singleChat': False,
             'messages': [{'openConversationId': 'key-chat', 'openMessageId': 'key-msg', 'createTime': '2026-10-20 08:30:00',
@@ -344,7 +352,7 @@ def verify_remask_on_resume():
         current = review.safe_text
         review.safe_text = lambda text: text if isinstance(text, str) else ''   # rules as they were before the fix
         try:
-            review.ingest(runs, run, '0', response)
+            feed(runs, run, response)
         finally:
             review.safe_text = current
         cache = runs / run
@@ -375,9 +383,9 @@ def verify_scope_and_groups():
         followed = {'id': 'fixture-open', 'title': '等演示群回复', 'detail': '现状', 'category': 'waiting', 'priority': 1,
                     'sources': [{'chat': '跟进群', 'time': '2026-10-19 09:00', 'quote': '请回复', 'messageId': 'm0', 'conversationId': 'open-group'}]}
         inbox.merge(root, {'tasks': [followed]})
-        run = review.start(runs, config, root, '2026-10-20T09:00:00+08:00', True)['run']
+        run = review.start(runs, config, root, '2026-10-20T09:00:00+08:00')['run']
         state = review.read(runs / run / 'review.json')
-        assert state['start'] == '2026-10-13T09:00:00+08:00' and state['mode'] == 'full', state['start']
+        assert state['start'] == '2026-10-19T09:00:00+08:00' and state['mode'] == 'incremental', state['start']
         def group(cid, title, sender, content, single=False):
             return {'openConversationId': cid, 'title': title, 'singleChat': single, 'messages': [
                 {'openConversationId': cid, 'openMessageId': cid + '-m', 'createTime': '2026-10-19 10:00:00',
@@ -390,15 +398,15 @@ def verify_scope_and_groups():
             group('everyone', '通知群', 'fixture-person', '@所有人 周五前提交'),
             group('open-group', '跟进群', 'fixture-person', '已经回复了'),
             group('announce', '公告群', 'fixture-self', '我发的公告')]}}
-        progress = review.ingest(runs, run, '0', response)
+        progress = feed(runs, run, response)
         chunks = review.read(runs / run / 'chunks.json')
         assert {c['conversationId'] for c in chunks} == {'direct', 'mention', 'mine', 'everyone', 'open-group'}, chunks
         state = review.read(runs / run / 'review.json')
         assert {g['conversationId'] for g in state['skippedConversations']} == {'quiet', 'announce'}
         assert progress['skippedGroups'] == 2 and progress['messages'] == 7
         assert review.skipped_note(state) == '按设置跳过2个未参与的群（共2条）；'
-        wide = review.start(runs.parent / 'other', {**config, 'fullScanDays': 30, 'groupScope': 'all', 'skipConversations': []},
-                            project / 'data2', '2026-10-20T09:00:00+08:00', True)
+        wide = review.start(runs.parent / 'other', {**config, 'scanWindowDays': 30, 'groupScope': 'all', 'skipConversations': []},
+                            project / 'data2', '2026-10-20T09:00:00+08:00')
         assert wide['start'] == '2026-10-01T00:00:00+08:00', wide['start']
     print('PASS: 7-day weekly scan, configurable window, participated groups, @mentions, open-task groups, skip list')
 
@@ -428,10 +436,10 @@ def verify_login_pairs():
     def response(messages, more=False, cursor=''):
         return {'success': True, 'result': {'hasMore': more, 'nextCursor': cursor, 'conversationMessagesList': [
             {'openConversationId': 'pair-chat', 'title': '演示同事', 'singleChat': True, 'messages': messages}]}}
-    def fresh(tmp, name, verify=False):
+    def fresh(tmp, name):
         project = pathlib.Path(tmp) / name; root = project / 'data'; runs = project / 'work/runs'
         config = {'timeZone': 'Asia/Taipei', 'profile': 'fixture:person', 'earliestDate': '2026-10-01',
-                  'dataDirectory': str(root), 'selfOpenDingTalkId': 'fixture-self', 'verifyMessagePages': verify}
+                  'dataDirectory': str(root), 'selfOpenDingTalkId': 'fixture-self'}
         return runs, root, config, review.start(runs, config, root, '2026-11-01T14:00:00+08:00')['run']
     def cached(runs, run):
         files = [*(runs / run / 'pages').glob('*.json'), runs / run / 'messages.json', runs / run / 'chunks.json']
@@ -454,11 +462,11 @@ def verify_login_pairs():
     assert not secret(review.message_body(nested))
     with tempfile.TemporaryDirectory(prefix='todo-login-') as tmp:
         # Two messages, one page: nothing persisted, shown or staged; repeating the page is idempotent.
-        runs, root, config, run = fresh(tmp, 'pair', verify=True)
-        page = response([msg('m1', '13:56:05', account), msg('m2', '13:56:09', password)])
-        review.ingest(runs, run, '0', page)
-        assert not secret(review.read(runs / run / 'review.json')), 'page awaiting a second read is stored masked'
-        review.ingest(runs, run, '0', page)
+        runs, root, config, run = fresh(tmp, 'pair')
+        resp = window(response([msg('m1', '13:56:05', account), msg('m2', '13:56:09', password)]))
+        review.capture(runs, run, resp)
+        assert not secret(review.read(runs / run / 'review.json')), 'pending capture is stored masked'
+        review.capture(runs, run, resp)
         assert not secret(cached(runs, run)) and not secret(review.read(runs / run / 'review.json'))
         shown = review.next_chunks(runs, run)['chunks']
         assert not secret(shown) and review.LOGIN_MASK in shown[0]['text']
@@ -467,22 +475,19 @@ def verify_login_pairs():
             'title': '核对演示服务', 'detail': '合成回归。', 'category': 'action', 'priority': 2}, 'messageIndexes': [1, 2]}]}, config)
         assert not secret(review.read(runs / run / 'delta.json'))
         assert review.clean_cached(review.read(runs / run / 'messages.json')[0]) == review.read(runs / run / 'messages.json')[0]
-        # Split across two pages: the earlier page is rewritten once the pair is complete; retrying it still matches.
-        runs, root, config, run = fresh(tmp, 'pages')
-        first = response([msg('p1', '13:56:05', account)], True, 'next')
-        review.ingest(runs, run, '0', first)
-        assert account in json.dumps(cached(runs, run), ensure_ascii=False), 'a lone address is kept until a pair appears'
-        review.ingest(runs, run, 'next', response([msg('p2', '13:56:09', password)], True, 'last'))
-        assert not secret(cached(runs, run)) and not secret(review.read(runs / run / 'review.json'))
-        review.ingest(runs, run, '0', first)   # same cursor again: compared with what was fetched, not what was masked
-        review.ingest(runs, run, 'last', response([msg('p3', '13:59:00', '收到，谢谢')]))
+        # A lone address with no password nearby stays readable; the pair in one window is masked.
+        runs, root, config, run = fresh(tmp, 'lone')
+        feed(runs, run, response([msg('p1', '13:56:05', account), msg('p3', '13:59:00', '收到，谢谢')]))
+        assert account in json.dumps(cached(runs, run), ensure_ascii=False), 'a lone address is kept'
+        runs, root, config, run = fresh(tmp, 'pair2')
+        feed(runs, run, response([msg('p1', '13:56:05', account), msg('p2', '13:56:09', password)]))
         assert not secret(cached(runs, run)) and not secret(review.next_chunks(runs, run)['chunks'])
         # A cache written before this fix: blocked at output, cleaned on resume, unchanged chunk keeps its note.
         runs, root, config, run = fresh(tmp, 'old')
         saved = review.mask_sequence, review.mask_message, review.scrub_pages
         review.mask_sequence, review.mask_message, review.scrub_pages = (lambda m: False), (lambda m: m), (lambda p, s: False)
         try:
-            review.ingest(runs, run, '0', {'success': True, 'result': {'hasMore': False, 'nextCursor': '', 'conversationMessagesList': [
+            feed(runs, run, {'result': {'conversationMessagesList': [
                 {'openConversationId': 'a-chat', 'title': '演示', 'singleChat': True, 'messages': [msg('o0', '09:00:00', '请核对演示事项。')]},
                 {'openConversationId': 'pair-chat', 'title': '演示同事', 'singleChat': True,
                  'messages': [msg('o1', '13:56:05', account), msg('o2', '13:56:09', password)]}]}})
@@ -499,7 +504,7 @@ def verify_login_pairs():
         assert list(state['reviewed']) == [clean[0]['id']] and state['remaskedAt']
         again = review.next_chunks(runs, run)['chunks']
         assert again[0]['conversationId'] == 'pair-chat' and not secret(again)
-    print('PASS: login pairs in one message, across messages and pages, quoted/forwarded, after a login cue; old cache blocked then cleaned; business text kept')
+    print('PASS: login pairs in one message, across messages and reads, quoted/forwarded, after a login cue; old cache blocked then cleaned; business text kept')
 
 
 def verify_redact_and_dingtalk_only():
@@ -518,7 +523,7 @@ def verify_redact_and_dingtalk_only():
                  'sender': '演示同事', 'senderOpenDingTalkId': 'fixture-person', 'content': content,
                  'forwardMessages': [{'openMessageId': cid + '-f', 'createTime': '2026-11-01 09:59:00', 'sender': '演示同事',
                                       'senderOpenDingTalkId': 'fixture-person', 'content': '转发里也有 ' + hidden}] if cid == 'b-chat' else []}]}
-        review.ingest(runs, run, '0', {'success': True, 'result': {'hasMore': False, 'nextCursor': '',
+        feed(runs, run, {'success': True, 'result': {'hasMore': False, 'nextCursor': '',
                       'conversationMessagesList': [chat('a-chat', '请核对演示事项。'), chat('b-chat', '新的密钥是 ' + hidden)]}})
         first = review.next_chunks(runs, run)['chunks']
         review.acknowledge(runs, run, [{'id': c['id'], 'sha': c['sha'], 'note': '已阅读合成的普通消息。'} for c in first])

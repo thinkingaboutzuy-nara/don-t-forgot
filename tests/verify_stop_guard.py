@@ -30,16 +30,27 @@ def fixture(project, session='fixture-owner', end=None):
 
 
 def page(time):
-    return {'success': True, 'result': {'hasMore': False, 'conversationMessagesList': [
+    return {'success': True, 'paging': {'truncated': False, 'sourceExhausted': True, 'hasMore': False, 'pages': 1, 'total': 1},
+            'result': {'hasMore': False, 'nextCursor': '', 'conversationMessagesList': [
         {'openConversationId': 'fixture-chat', 'title': '演示', 'singleChat': True,
-         'messages': [{'openMessageId': 'fixture-message', 'sender': '演示同事',
+         'messages': [{'openConversationId': 'fixture-chat', 'openMessageId': 'fixture-message', 'sender': '演示同事',
                        'senderOpenDingTalkId': 'fixture-person', 'createTime': dt.datetime.fromisoformat(time).strftime('%Y-%m-%d %H:%M:%S'),
                        'content': '请核对演示事项。'}]}]}}
 
 
+def empty_window():
+    return {'success': True, 'paging': {'truncated': False, 'sourceExhausted': True, 'hasMore': False, 'pages': 0, 'total': 0},
+            'result': {'hasMore': False, 'nextCursor': '', 'conversationMessagesList': []}}
+
+
+def feed(runs, key, resp):
+    review.capture(runs, key, resp)
+    return review.capture(runs, key, resp)
+
+
 def complete(runs, key):
     state = review.load_run(runs, key)[1]
-    review.ingest(runs, key, '0', {'success': True, 'result': {'hasMore': False, 'conversationMessagesList': []}})
+    feed(runs, key, empty_window())
     for check in state['requiredChecks']:
         review.check_stage(runs, key, check, '合成来源核对完成，无外部业务写入。')
     review.finish(runs, key, {'tasks': []}, '合成整理已完成。')
@@ -61,7 +72,7 @@ def verify():
         assert guard.handle(project, {**event, 'session_id': 'unrelated-chat'}) == {}
         first = guard.handle(project, event)
         assert first['decision'] == 'block' and 'fetch-command' in first['reason']
-        review.ingest(runs, key, '0', page(review.load_run(runs, key)[1]['end']))
+        feed(runs, key, page(review.load_run(runs, key)[1]['end']))
         review.record_failure(runs, key, '191条待审阅，下一轮继续，尚未完成。')
         second = guard.handle(project, {**event, 'stop_hook_active': True})
         assert second['decision'] == 'block' and ' next ' in second['reason'], 'progress-only fail must continue'

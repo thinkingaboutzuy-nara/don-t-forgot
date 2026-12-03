@@ -18,8 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Merge logic
         run: python3 tests/verify_merge.py
+      - name: Whole-window capture convergence
+        run: python3 tests/verify_capture.py
       - name: Review resume and completion gate
         run: python3 tests/verify_review.py
+      - name: Stop-hook continuation guard
+        run: python3 tests/verify_stop_guard.py
       - name: Window state logic
         run: python3 tests/verify_store.py
       - name: Build app
